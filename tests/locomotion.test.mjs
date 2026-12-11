@@ -11,12 +11,12 @@ const temporary = await mkdtemp(join(tmpdir(), 'portfolio-rig-'));
 const output = join(temporary, 'rig.mjs');
 await build({
   stdin: {
-    contents: `export { sculptStage } from './src/scripts/walk/figure'; export { makePerson, pose } from './src/scripts/walk/person'; export { advanceRoot, advanceGait, advanceTravel } from './src/scripts/walk/locomotion'; export { weigh } from './src/scripts/walk/sculpt'; export { dims, LOOKS, HEAD_R } from './src/scripts/walk/looks'; export * as THREE from 'three';`,
+    contents: `export { sculptStage } from './src/scripts/walk/figure'; export { makePerson, pose } from './src/scripts/walk/person'; export { advanceRoot, advanceGait, advanceTravel } from './src/scripts/walk/locomotion'; export { weigh, sphere, smin, polygonize } from './src/scripts/walk/sculpt'; export { dims, LOOKS, HEAD_R } from './src/scripts/walk/looks'; export * as THREE from 'three';`,
     resolveDir: root,
   },
   bundle: true, platform: 'node', format: 'esm', outfile: output,
 });
-const { advanceRoot, advanceGait, advanceTravel, sculptStage, makePerson, pose, weigh, dims, LOOKS, HEAD_R, THREE } = await import(pathToFileURL(output).href);
+const { advanceRoot, advanceGait, advanceTravel, sculptStage, makePerson, pose, weigh, sphere, smin, polygonize, dims, LOOKS, HEAD_R, THREE } = await import(pathToFileURL(output).href);
 await rm(temporary, { recursive: true });
 
 test('root motion stays within walking speed in either direction and never overshoots', () => {
@@ -144,4 +144,50 @@ test('every age keeps a standing skeleton the sculpt and the rig can share', () 
   // Only the youngest stage uses the shorter leg fraction.
   const child = dims(0).legLen / dims(0).H;
   for (let stage = 1; stage < LOOKS.length; stage++) assert(dims(stage).legLen / dims(stage).H > child);
+});
+
+test('a sculpted sphere is closed, sits on the surface, and faces outward', () => {
+  // The fallback body is this same pipeline: a signed distance, a smooth join, then marching cubes.
+  const radius = 0.5;
+  const field = sphere([0, 0, 0], radius);
+  assert(field(0, 0, 0) < 0);
+  assert(Math.abs(field(radius, 0, 0)) < 1e-12);
+  assert(Math.abs(field(0, -radius, 0)) < 1e-12);
+  assert(field(0, 0, radius + 0.25) > 0.2);
+  // Equal distances dip by a quarter of the blend radius; a wide gap stays a hard minimum.
+  assert(Math.abs(smin(0.2, 0.2, 0.16) - 0.16) < 1e-12);
+  assert.equal(smin(1, -1, 0.2), -1);
+  assert.equal(smin(0.4, -0.1, 0), -0.1);
+  assert(smin(0.3, 0.5, 0.4) <= Math.min(0.3, 0.5));
+
+  const geo = polygonize(field, [-1, -1, -1], [1, 1, 1], 0.2);
+  const pos = geo.getAttribute('position');
+  const nrm = geo.getAttribute('normal');
+  const index = geo.getIndex();
+  assert(pos.count > 20);
+  assert(index && index.count >= 60 && index.count % 3 === 0);
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), y = pos.getY(i), z = pos.getZ(i);
+    const dist = Math.hypot(x, y, z);
+    assert(Number.isFinite(dist) && Math.abs(dist - radius) < 0.12, `vertex ${dist} off the sphere`);
+    const nx = nrm.getX(i), ny = nrm.getY(i), nz = nrm.getZ(i);
+    assert(Math.abs(Math.hypot(nx, ny, nz) - 1) < 1e-5);
+    assert(nx * x + ny * y + nz * z > 0, 'vertex normal points into the sphere');
+  }
+  const idx = index.array;
+  const edges = new Map();
+  const edgeKey = (a, b) => (a < b ? `${a}:${b}` : `${b}:${a}`);
+  for (let t = 0; t < idx.length; t += 3) {
+    const a = idx[t], b = idx[t + 1], c = idx[t + 2];
+    const ax = pos.getX(a), ay = pos.getY(a), az = pos.getZ(a);
+    const ux = pos.getX(b) - ax, uy = pos.getY(b) - ay, uz = pos.getZ(b) - az;
+    const wx = pos.getX(c) - ax, wy = pos.getY(c) - ay, wz = pos.getZ(c) - az;
+    const cx = uy * wz - uz * wy, cy = uz * wx - ux * wz, cz = ux * wy - uy * wx;
+    const mx = (ax + pos.getX(b) + pos.getX(c)) / 3;
+    const my = (ay + pos.getY(b) + pos.getY(c)) / 3;
+    const mz = (az + pos.getZ(b) + pos.getZ(c)) / 3;
+    assert(cx * mx + cy * my + cz * mz > 0, 'triangle winds inward');
+    for (const [u, v] of [[a, b], [b, c], [c, a]]) edges.set(edgeKey(u, v), (edges.get(edgeKey(u, v)) ?? 0) + 1);
+  }
+  for (const count of edges.values()) assert.equal(count, 2);
 });
